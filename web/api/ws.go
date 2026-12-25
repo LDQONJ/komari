@@ -8,6 +8,7 @@ import (
 	"github.com/komari-monitor/komari/database/accounts"
 	"github.com/komari-monitor/komari/database/dbcore"
 	"github.com/komari-monitor/komari/database/models"
+	"github.com/komari-monitor/komari/internal/trafficledger"
 	v2 "github.com/komari-monitor/komari/protocol/v2"
 	agent_runtime "github.com/komari-monitor/komari/web/agent"
 )
@@ -76,19 +77,24 @@ func GetClients(c *gin.Context) {
 		}
 
 		//过往节点数据信息
-		for key, report := range agent_runtime.GetLatestReport() {
+		agent_runtime.CopyLatestReportsInto(resp.Data, func(key string) bool {
 			if !isLogin && hiddenMap[key] {
-				continue
+				return false
 			}
 			if uuID != "" && key != uuID {
-				continue
+				return false
 			}
-
+			return true
+		})
+		for key, report := range resp.Data {
 			report.UUID = "" // 不暴露 uuid
+			traffic := trafficledger.ResolveDisplay(key, report.Network.TotalUp, report.Network.TotalDown)
+			report.Network.TotalUp = traffic.Up
+			report.Network.TotalDown = traffic.Down
 			if report.CPU.Usage == 0 {
 				report.CPU.Usage = 0.01
 			}
-			resp.Data[key] = *report
+			resp.Data[key] = report
 		}
 
 		if err := conn.WriteJSON(gin.H{"status": "success", "data": resp}); err != nil {

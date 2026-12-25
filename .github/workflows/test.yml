@@ -39,6 +39,9 @@ jobs:
           echo "gofmt reports $count file(s) needing formatting."
           gofmt -l . | grep -v '^web/node_modules' | head -20 || true
 
+      - name: Build default frontend
+        uses: ./.github/actions/build-frontend
+
       - name: Vet
         run: go vet ./...
 
@@ -49,7 +52,7 @@ jobs:
         run: go test ./... -count=2 -shuffle=on -timeout 15m
 
       - name: Race detector
-        run: go test -race ./pkg/metric/ ./internal/metricstore/ ./internal/plugin/ ./web/connection/ ./web/api/terminal/ -count=1 -timeout 15m
+        run: go test -race ./pkg/rpc/ ./utils/geoip/ ./internal/metricstore/ ./internal/plugin/ ./web/connection/ ./web/api/terminal/ -count=1 -timeout 15m
 
       - name: Coverage
         run: |

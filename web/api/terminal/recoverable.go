@@ -33,14 +33,21 @@ func pruneTerminatedSessionsLocked(now time.Time) {
 }
 
 func recordTerminatedSessionLocked(id, clientUUID string) {
+	recordTerminatedSessionWithRetentionLocked(id, clientUUID, terminalSessionRetention)
+}
+
+func recordTerminatedSessionWithRetentionLocked(id, clientUUID string, retention time.Duration) {
 	if id == "" || clientUUID == "" {
 		return
+	}
+	if retention <= 0 {
+		retention = terminalSessionRetention
 	}
 	now := time.Now()
 	pruneTerminatedSessionsLocked(now)
 	terminatedSessions[id] = terminatedSessionEntry{
 		uuid:      clientUUID,
-		expiresAt: now.Add(terminalSessionRetention),
+		expiresAt: now.Add(retention),
 	}
 }
 
@@ -79,14 +86,18 @@ func ListRecoverableSessions(userUUID string, isAPIKey bool, clientUUID string) 
 	}
 
 	clientUUID = strings.TrimSpace(clientUUID)
+	now := time.Now()
 
 	TerminalSessionsMutex.Lock()
 	items := make([]sortableSession, 0)
 	for id, session := range TerminalSessions {
-		if session == nil || session.Browser != nil {
+		if session == nil || session.Browser != nil || session.Headless != nil {
 			continue
 		}
-		if !isAPIKey && session.UserUUID != userUUID {
+		if !session.cleanupDeadline.IsZero() && !session.cleanupDeadline.After(now) {
+			continue
+		}
+		if !isAPIKey && (userUUID == "" || session.UserUUID != userUUID) {
 			continue
 		}
 		if clientUUID != "" && session.UUID != clientUUID {
@@ -117,13 +128,78 @@ func ListRecoverableSessions(userUUID string, isAPIKey bool, clientUUID string) 
 	return result
 }
 
+// CloseSessionsByClientUUID force-closes every terminal session bound to a
+// deleted client, including sessions still attached to a browser. Ownership
+// checks do not apply because the client itself is gone.
+func CloseSessionsByClientUUID(clientUUID string) {
+	if clientUUID == "" {
+		return
+	}
+	type auditTarget struct {
+		id      string
+		session *TerminalSession
+	}
+	var browsers, agents []*connection.SafeConn
+	var headlessList []*HeadlessEndpoint
+	var targets []auditTarget
+
+	TerminalSessionsMutex.Lock()
+	for id, session := range TerminalSessions {
+		if session == nil || session.UUID != clientUUID {
+			continue
+		}
+		stopCleanup(session)
+		if session.auditEndReason == "" {
+			session.auditEndReason = "terminated"
+		}
+		stopForwardWaitLocked(session)
+		if session.Browser != nil {
+			browsers = append(browsers, session.Browser)
+		}
+		if session.Agent != nil {
+			agents = append(agents, session.Agent)
+		}
+		if session.Headless != nil {
+			headlessList = append(headlessList, session.Headless)
+		}
+		recordTerminatedSessionWithRetentionLocked(id, clientUUID, session.retentionDuration())
+		delete(TerminalSessions, id)
+		targets = append(targets, auditTarget{id: id, session: session})
+	}
+	TerminalSessionsMutex.Unlock()
+
+	for _, target := range targets {
+		finalizeSessionAudit(target.id, target.session)
+	}
+	for _, headless := range headlessList {
+		headless.Close()
+	}
+	for _, browser := range browsers {
+		notifyTerminate(browser)
+		_ = browser.Close()
+	}
+	for _, agent := range agents {
+		notifyTerminate(agent)
+		_ = agent.Close()
+	}
+}
+
 // TerminateRecoverableSessions closes recoverable (Browser == nil) sessions
 // owned by the caller and sends terminate to attached agents. Sessions that
 // already have an active browser attached are left untouched.
 func TerminateRecoverableSessions(userUUID string, isAPIKey bool, requestIDs []string) []string {
+	return TerminateRecoverableSessionsWithClientID(userUUID, isAPIKey, requestIDs, "")
+}
+
+// TerminateRecoverableSessionsWithClientID closes recoverable sessions owned by
+// the caller. When clientID is non-empty, a session still attached to that same
+// browser clientID (e.g. half-open socket when closing a tab) is also closed,
+// while sessions attached to any other browser tab remain protected.
+func TerminateRecoverableSessionsWithClientID(userUUID string, isAPIKey bool, requestIDs []string, clientID string) []string {
 	if len(requestIDs) == 0 {
 		return []string{}
 	}
+	clientID = strings.TrimSpace(clientID)
 
 	type terminatedAuditTarget struct {
 		id      string
@@ -131,6 +207,7 @@ func TerminateRecoverableSessions(userUUID string, isAPIKey bool, requestIDs []s
 	}
 	seen := make(map[string]struct{}, len(requestIDs))
 	terminated := make([]string, 0, len(requestIDs))
+	browsers := make([]*connection.SafeConn, 0, len(requestIDs))
 	agents := make([]*connection.SafeConn, 0, len(requestIDs))
 	auditTargets := make([]terminatedAuditTarget, 0, len(requestIDs))
 
@@ -146,10 +223,13 @@ func TerminateRecoverableSessions(userUUID string, isAPIKey bool, requestIDs []s
 		seen[id] = struct{}{}
 
 		session := TerminalSessions[id]
-		if session == nil || session.Browser != nil {
+		if session == nil || session.Headless != nil {
 			continue
 		}
-		if !isAPIKey && session.UserUUID != userUUID {
+		if session.Browser != nil && (clientID == "" || session.BrowserClientID != clientID) {
+			continue
+		}
+		if !isAPIKey && (userUUID == "" || session.UserUUID != userUUID) {
 			continue
 		}
 
@@ -158,10 +238,14 @@ func TerminateRecoverableSessions(userUUID string, isAPIKey bool, requestIDs []s
 			session.auditEndReason = "terminated"
 		}
 		stopForwardWaitLocked(session)
+		if session.Browser != nil {
+			browsers = append(browsers, session.Browser)
+		}
 		if session.Agent != nil {
 			agents = append(agents, session.Agent)
-		} else if session.UUID != "" {
-			recordTerminatedSessionLocked(id, session.UUID)
+		}
+		if session.UUID != "" {
+			recordTerminatedSessionWithRetentionLocked(id, session.UUID, session.retentionDuration())
 		}
 		delete(TerminalSessions, id)
 		terminated = append(terminated, id)
@@ -173,6 +257,10 @@ func TerminateRecoverableSessions(userUUID string, isAPIKey bool, requestIDs []s
 		finalizeSessionAudit(target.id, target.session)
 	}
 
+	for _, browser := range browsers {
+		notifyTerminate(browser)
+		_ = browser.Close()
+	}
 	for _, agent := range agents {
 		notifyTerminate(agent)
 		_ = agent.Close()

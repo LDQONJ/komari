@@ -2,10 +2,12 @@ package jsonrpc
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -54,8 +56,17 @@ func dispatchWithSensitive(ctx context.Context, c *gin.Context, meta *rpc.Contex
 		if code == "" && c != nil {
 			code = headerOrQueryTwoFACode(c)
 		}
-		if err := api.VerifySensitive2FACore(meta.Principal.UserUUID, code, meta.Principal.IsAPIKey); err != nil {
-			return rpc.ErrorResponse(req.ID, rpc.PermissionDenied, err.Error(), nil)
+		if code != "" || meta.Principal.IsAPIKey || meta.SessionToken == "" {
+			if err := api.VerifySensitive2FACore(meta.Principal.UserUUID, code, meta.Principal.IsAPIKey); err != nil {
+				return rpc.ErrorResponse(req.ID, rpc.PermissionDenied, err.Error(), nil)
+			}
+			if code != "" && !meta.Principal.IsAPIKey && meta.SessionToken != "" {
+				accounts.GrantStepUp(meta.SessionToken, meta.Principal.UserUUID, meta.RemoteIP)
+			}
+		} else if _, ok := accounts.GetStepUpExpiry(meta.SessionToken, meta.Principal.UserUUID, meta.RemoteIP); !ok {
+			if err := api.VerifySensitive2FACore(meta.Principal.UserUUID, "", false); err != nil {
+				return rpc.ErrorResponse(req.ID, rpc.PermissionDenied, err.Error(), nil)
+			}
 		}
 	}
 	return Dispatch(ctx, meta, req)
@@ -143,6 +154,40 @@ func servePost(c *gin.Context) {
 	}
 }
 
+// BuildContextMeta constructs an *rpc.ContextMeta from a Gin request context.
+func BuildContextMeta(c *gin.Context) *rpc.ContextMeta {
+	return buildContextMeta(c)
+}
+
+func requestOriginFromGin(c *gin.Context) string {
+	if c == nil || c.Request == nil {
+		return ""
+	}
+	host := strings.TrimSpace(c.GetHeader("X-Forwarded-Host"))
+	if idx := strings.Index(host, ","); idx >= 0 {
+		host = strings.TrimSpace(host[:idx])
+	}
+	if host == "" {
+		host = strings.TrimSpace(c.Request.Host)
+	}
+	if host == "" || strings.ContainsAny(host, " \t\r\n/\\") {
+		return ""
+	}
+	scheme := strings.TrimSpace(c.GetHeader("X-Forwarded-Proto"))
+	if idx := strings.Index(scheme, ","); idx >= 0 {
+		scheme = strings.TrimSpace(scheme[:idx])
+	}
+	scheme = strings.ToLower(scheme)
+	if scheme != "http" && scheme != "https" {
+		if c.Request.TLS != nil {
+			scheme = "https"
+		} else {
+			scheme = "http"
+		}
+	}
+	return scheme + "://" + host
+}
+
 // buildContextMeta 从 gin.Context 构建 *rpc.ContextMeta。
 // 复用 IdentityMiddleware 已识别的 principal(api.GetPrincipal)；若未识别则兜底调用
 // api.IdentifyPrincipal。填充 principal、Permission(兼容)、User、各 UUID、token 等字段。
@@ -154,10 +199,11 @@ func buildContextMeta(c *gin.Context) *rpc.ContextMeta {
 	}
 
 	meta := &rpc.ContextMeta{
-		Principal:  p,
-		Permission: p.PrimaryRole(), // 兼容现有 handler 与 Dispatch
-		RemoteIP:   c.ClientIP(),
-		UserAgent:  c.GetHeader("User-Agent"),
+		Principal:     p,
+		Permission:    p.PrimaryRole(), // 兼容现有 handler 与 Dispatch
+		RemoteIP:      c.ClientIP(),
+		UserAgent:     c.GetHeader("User-Agent"),
+		RequestOrigin: requestOriginFromGin(c),
 	}
 
 	// 根据主体类型填充具体字段。
@@ -197,7 +243,7 @@ func hasTempShareAccess(c *gin.Context) bool {
 		return false
 	}
 	allowKey, err := config.GetAs[string]("tempory_share_token", "")
-	if err != nil || allowKey == "" || tempKey != allowKey {
+	if err != nil || allowKey == "" || len(tempKey) != len(allowKey) || subtle.ConstantTimeCompare([]byte(tempKey), []byte(allowKey)) != 1 {
 		return false
 	}
 	return expireAt >= time.Now().Unix()

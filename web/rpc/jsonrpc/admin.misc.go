@@ -14,7 +14,6 @@ import (
 	"github.com/komari-monitor/komari/database/auditlog"
 	"github.com/komari-monitor/komari/database/dbcore"
 	"github.com/komari-monitor/komari/database/models"
-	"github.com/komari-monitor/komari/database/records"
 	"github.com/komari-monitor/komari/database/tasks"
 	"github.com/komari-monitor/komari/internal/config"
 	"github.com/komari-monitor/komari/internal/lifecycle"
@@ -38,7 +37,10 @@ func init() {
 	})
 	RegisterWithGroupAndMeta("deleteSession", rpc.RoleAdmin, adminDeleteSession, &rpc.MethodMeta{
 		Name:    "admin:deleteSession",
-		Summary: "Delete a session by token",
+		Summary: "Delete a session by public session ID",
+		Params: []rpc.ParamMeta{
+			{Name: "session", Type: "string", Required: true, Description: "Opaque session identifier returned by admin:getSessions"},
+		},
 		Returns: "null",
 	})
 	RegisterWithGroupAndMeta("deleteAllSessions", rpc.RoleAdmin, adminDeleteAllSessions, &rpc.MethodMeta{
@@ -57,9 +59,11 @@ func init() {
 		Returns: "{ last_run_version: string | null }",
 	})
 	RegisterWithGroupAndMeta("editSettings", rpc.RoleAdmin, adminEditSettings, &rpc.MethodMeta{
-		Name:    "admin:editSettings",
-		Summary: "Update settings (partial)",
-		Returns: "null | { restart_required: true, guide_path: string }",
+		Name:             "admin:editSettings",
+		Summary:          "Update settings (partial)",
+		Description:      "Pass setting key/value pairs directly in the parameter object.",
+		AdditionalParams: true,
+		Returns:          "null | { restart_required: true, guide_path: string }",
 	})
 	RegisterWithGroupAndMeta("clearAllRecords", rpc.RoleAdmin, adminClearAllRecords, &rpc.MethodMeta{
 		Name:    "admin:clearAllRecords",
@@ -67,20 +71,25 @@ func init() {
 		Returns: "null",
 	})
 	RegisterWithGroupAndMeta("orderClients", rpc.RoleAdmin, adminOrderClients, &rpc.MethodMeta{
-		Name:    "admin:orderClients",
-		Summary: "Reorder clients (map of uuid->weight)",
+		Name:             "admin:orderClients",
+		Summary:          "Reorder clients (map of uuid->weight)",
+		Description:      "Pass either { \"<uuid>\": <weight> } directly or { \"order\": { \"<uuid>\": <weight> } }.",
+		AdditionalParams: true,
+		Params: []rpc.ParamMeta{
+			{Name: "order", Type: "object", Description: "Optional wrapper map of client UUID -> integer weight"},
+		},
 		Returns: "null",
 	})
 }
 
 func adminGetSessions(ctx context.Context, _ *rpc.JsonRpcRequest) (any, *rpc.JsonRpcError) {
-	ss, err := accounts.GetAllSessions()
+	ss, err := accounts.GetAllSessionInfos()
 	if err != nil {
 		return nil, rpc.MakeError(rpc.InternalError, "Failed to retrieve sessions: "+err.Error(), nil)
 	}
 	current := ""
-	if meta := rpc.MetaFromContext(ctx); meta != nil {
-		current = meta.SessionToken
+	if meta := rpc.MetaFromContext(ctx); meta != nil && meta.SessionToken != "" {
+		current = accounts.SessionPublicID(meta.SessionToken)
 	}
 	return map[string]any{"current": current, "data": ss}, nil
 }
@@ -88,19 +97,29 @@ func adminGetSessions(ctx context.Context, _ *rpc.JsonRpcRequest) (any, *rpc.Jso
 func adminDeleteSession(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.JsonRpcError) {
 	var params struct {
 		Session string `json:"session"`
+		ID      string `json:"id"`
 	}
 	req.BindParams(&params)
-	if params.Session == "" {
+	identifier := strings.TrimSpace(params.Session)
+	if identifier == "" {
+		identifier = strings.TrimSpace(params.ID)
+	}
+	if identifier == "" {
 		return nil, rpc.MakeError(rpc.InvalidParams, "session is required", nil)
 	}
-	var existing models.Session
-	found := dbcore.GetDBInstance().Where("session = ?", params.Session).Limit(1).Find(&existing).RowsAffected > 0
-	if err := accounts.DeleteSession(params.Session); err != nil {
+	existing, found, err := accounts.DeleteSessionByIdentifier(identifier)
+	if err != nil {
 		return nil, rpc.MakeError(rpc.InternalError, "Failed to delete session: "+err.Error(), nil)
 	}
 	actor, ip := auditActor(ctx)
-	parts := []string{"Delete session: session=" + auditlog.MaskToken(params.Session)}
-	if found {
+	displayID := identifier
+	if found && existing != nil {
+		displayID = accounts.SessionPublicIDFromHash(existing.Session)
+	} else {
+		displayID = auditlog.MaskToken(identifier)
+	}
+	parts := []string{"Delete session: session=" + displayID}
+	if found && existing != nil {
 		if userLabel := auditlog.FormatUserUUID(existing.UUID); userLabel != "" {
 			parts = append(parts, "user="+userLabel)
 		}
@@ -172,6 +191,19 @@ func adminEditSettings(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.
 		return nil, rpc.MakeError(rpc.InvalidParams, "Invalid or missing request body: "+err.Error(), nil)
 	}
 	removeRetiredLowResourceMode(cfg)
+	if timezone, exists := cfg[config.TrafficDefaultTimezoneKey]; exists {
+		value, ok := timezone.(string)
+		if !ok {
+			return nil, rpc.MakeError(rpc.InvalidParams, "traffic_default_timezone must be a string", nil)
+		}
+		value = strings.TrimSpace(value)
+		if value != "" {
+			if _, err := time.LoadLocation(value); err != nil {
+				return nil, rpc.MakeError(rpc.InvalidParams, "traffic_default_timezone must be a valid IANA timezone", nil)
+			}
+		}
+		cfg[config.TrafficDefaultTimezoneKey] = value
+	}
 	if err := validateMetricRollupSettingChanges(cfg); err != nil {
 		return nil, rpc.MakeError(rpc.InvalidParams, err.Error(), nil)
 	}
@@ -393,8 +425,7 @@ func toInt(v any, fallback int) int {
 }
 
 func adminClearAllRecords(ctx context.Context, _ *rpc.JsonRpcRequest) (any, *rpc.JsonRpcError) {
-
-	records.DeleteAll()
+	metricstore.DeleteAllRecords(ctx)
 	tasks.DeleteAllPingRecords()
 	actor, ip := auditActor(ctx)
 	auditlog.Log(ip, actor, "Clear all load and ping records (all clients)", "warn")
@@ -404,7 +435,13 @@ func adminClearAllRecords(ctx context.Context, _ *rpc.JsonRpcRequest) (any, *rpc
 func adminOrderClients(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.JsonRpcError) {
 	var order map[string]int
 	if err := req.BindParams(&order); err != nil {
-		return nil, rpc.MakeError(rpc.InvalidParams, "Invalid or missing request body: "+err.Error(), nil)
+		var wrapped struct {
+			Order map[string]int `json:"order"`
+		}
+		if err2 := req.BindParams(&wrapped); err2 != nil || wrapped.Order == nil {
+			return nil, rpc.MakeError(rpc.InvalidParams, "Invalid or missing request body: "+err.Error(), nil)
+		}
+		order = wrapped.Order
 	}
 	db := dbcore.GetDBInstance()
 	for uuid, weight := range order {

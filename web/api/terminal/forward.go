@@ -1,12 +1,66 @@
 package terminal
 
 import (
+	"sync"
 	"time"
 
 	"github.com/gorilla/websocket"
 	"github.com/komari-monitor/komari/database/auditlog"
 	"github.com/komari-monitor/komari/web/connection"
 )
+
+var (
+	terminalPingInterval = 30 * time.Second
+	terminalReadWait     = 75 * time.Second
+	terminalWriteWait    = 10 * time.Second
+)
+
+// startTerminalKeepalive configures WebSocket Ping/Pong keepalive and read
+// deadlines so reverse proxies do not drop idle waiting connections and
+// half-open sockets (e.g. sleeping browser) are detected promptly.
+func startTerminalKeepalive(conn *connection.SafeConn) (stop func(), refreshReadDeadline func()) {
+	if conn == nil {
+		return func() {}, func() {}
+	}
+	readWait := terminalReadWait
+	writeWait := terminalWriteWait
+	pingInterval := terminalPingInterval
+
+	refresh := func() {
+		_ = conn.SetReadDeadline(time.Now().Add(readWait))
+	}
+	refresh()
+	conn.SetPongHandler(func(string) error {
+		return conn.SetReadDeadline(time.Now().Add(readWait))
+	})
+	conn.SetPingHandler(func(data string) error {
+		if err := conn.SetReadDeadline(time.Now().Add(readWait)); err != nil {
+			return err
+		}
+		return conn.WriteControl(websocket.PongMessage, []byte(data), time.Now().Add(writeWait))
+	})
+
+	done := make(chan struct{})
+	go func() {
+		ticker := time.NewTicker(pingInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-done:
+				return
+			case <-ticker.C:
+				if err := conn.WriteControl(websocket.PingMessage, nil, time.Now().Add(writeWait)); err != nil {
+					return
+				}
+			}
+		}
+	}()
+
+	var once sync.Once
+	return func() {
+		once.Do(func() { close(done) })
+	}, refresh
+}
 
 // ForwardTerminal pumps frames between the browser and the agent until one of
 // them ends the session. An unexpected break suspends only the broken side and
@@ -32,7 +86,10 @@ func ForwardTerminal(id string, browser, agent *connection.SafeConn) {
 		startedAt    time.Time
 	)
 	startBrowser, startAgent := false, false
-	if session != nil && session.Browser == browser && session.Agent == agent {
+	// 先核对 RequesterIp 再递增状态：部署在 Unix Socket 或异常反代后时
+	// ClientIP 可能为空，此时必须直接退出，不能让 activeForwarders/auditConnects
+	// 泄漏卡住会话终态审计与后续转发。
+	if session != nil && session.Browser == browser && session.Agent == agent && session.RequesterIp != "" {
 		requesterIp, userUUID, clientUUID = session.RequesterIp, session.UserUUID, session.UUID
 		stopForwardWaitLocked(session)
 		stop = make(chan struct{})
@@ -137,29 +194,39 @@ func currentAgentForBrowser(id string, browser *connection.SafeConn) (*connectio
 	return session.Agent, true
 }
 
-func currentBrowserForAgent(id string, agent *connection.SafeConn) (*connection.SafeConn, bool) {
+func currentPeerForAgent(id string, agent *connection.SafeConn) (*connection.SafeConn, *HeadlessEndpoint, bool) {
 	TerminalSessionsMutex.Lock()
 	defer TerminalSessionsMutex.Unlock()
 	session := TerminalSessions[id]
 	if session == nil || session.Agent != agent {
-		return nil, false
+		return nil, nil, false
 	}
-	return session.Browser, true
+	return session.Browser, session.Headless, true
 }
 
+// terminalMaxFrameBytes caps one WebSocket message so a compromised or
+// malfunctioning peer cannot exhaust server memory with a single giant frame.
+const terminalMaxFrameBytes = 1 << 20
+
 func pumpBrowserFrames(id string, browser *connection.SafeConn) {
+	browser.SetReadLimit(terminalMaxFrameBytes)
+	stopKeepalive, refreshReadDeadline := startTerminalKeepalive(browser)
+	defer stopKeepalive()
+
 	for {
 		messageType, data, err := browser.ReadMessage()
 		if err != nil {
 			suspendBrowser(id, browser)
 			return
 		}
+		refreshReadDeadline()
 		if messageType == websocket.TextMessage {
 			if control, ok := parseControl(data); ok {
 				switch control.Type {
 				case controlTypeTerminate, "close":
 					// 浏览器主动结束：closeSession 会把 terminate 转给被控端。
-					closeSession(id)
+					// 身份校验保证被替换掉的旧连接的 terminate 不会误关新世代会话。
+					closeSessionIfCurrent(id, browser)
 					return
 				}
 				agent, active := currentAgentForBrowser(id, browser)
@@ -190,23 +257,31 @@ func pumpBrowserFrames(id string, browser *connection.SafeConn) {
 }
 
 func pumpAgentFrames(id string, agent *connection.SafeConn) {
+	agent.SetReadLimit(terminalMaxFrameBytes)
+	stopKeepalive, refreshReadDeadline := startTerminalKeepalive(agent)
+	defer stopKeepalive()
+
 	for {
 		messageType, data, err := agent.ReadMessage()
 		if err != nil {
 			suspendAgent(id, agent)
 			return
 		}
+		refreshReadDeadline()
 		if messageType == websocket.TextMessage {
 			if control, ok := parseControl(data); ok {
 				switch control.Type {
 				case controlTypeTerminate:
 					// 被控端结束（shell 退出等）：closeSession 会转给浏览器。
-					closeSession(id)
+					closeSessionIfCurrent(id, agent)
 					return
-				case controlTypeHeartbeat:
-					browser, active := currentBrowserForAgent(id, agent)
+				case controlTypeHeartbeat, controlTypeMeta:
+					browser, headless, active := currentPeerForAgent(id, agent)
 					if !active {
 						return
+					}
+					if control.Type == controlTypeMeta && headless != nil {
+						headless.SetMeta(data)
 					}
 					if browser != nil {
 						if err = browser.WriteMessage(websocket.TextMessage, data); err != nil {
@@ -219,9 +294,12 @@ func pumpAgentFrames(id string, agent *connection.SafeConn) {
 				continue
 			}
 		}
-		browser, active := currentBrowserForAgent(id, agent)
+		browser, headless, active := currentPeerForAgent(id, agent)
 		if !active {
 			return
+		}
+		if headless != nil {
+			headless.AppendOutput(data)
 		}
 		if browser == nil {
 			continue

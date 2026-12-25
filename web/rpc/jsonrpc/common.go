@@ -15,16 +15,16 @@ import (
 	"github.com/komari-monitor/komari/database/tasks"
 	"github.com/komari-monitor/komari/internal/config"
 	"github.com/komari-monitor/komari/internal/metricstore"
+	"github.com/komari-monitor/komari/internal/trafficledger"
+	"github.com/komari-monitor/komari/internal/ttlcache"
 	"github.com/komari-monitor/komari/pkg/rpc"
 	v2 "github.com/komari-monitor/komari/protocol/v2"
 	"github.com/komari-monitor/komari/utils"
 	agent_runtime "github.com/komari-monitor/komari/web/agent"
-
-	cache "github.com/patrickmn/go-cache"
 )
 
 // pingstats:<uuid>
-var pingStatsCache = cache.New(1*time.Minute, 2*time.Minute)
+var pingStatsCache = ttlcache.New[string, map[string]pingStat](1 * time.Minute)
 
 type pingStat struct {
 	Name   string  `json:"name"`
@@ -42,10 +42,8 @@ func getPingStatsForNode(uuid string, pingTasks []models.PingTask) map[string]pi
 		return map[string]pingStat{}
 	}
 	key := fmt.Sprintf("pingstats:%s", uuid)
-	if v, ok := pingStatsCache.Get(key); ok {
-		if m, ok2 := v.(map[string]pingStat); ok2 {
-			return m
-		}
+	if m, ok := pingStatsCache.Get(key); ok {
+		return m
 	}
 	// 筛选属于该节点的任务
 	assigned := make([]models.PingTask, 0, 4)
@@ -56,7 +54,7 @@ func getPingStatsForNode(uuid string, pingTasks []models.PingTask) map[string]pi
 	}
 	if len(assigned) == 0 {
 		empty := map[string]pingStat{}
-		pingStatsCache.Set(key, empty, cache.DefaultExpiration)
+		pingStatsCache.Set(key, empty, ttlcache.DefaultExpiration)
 		return empty
 	}
 	end := time.Now().UTC()
@@ -64,7 +62,7 @@ func getPingStatsForNode(uuid string, pingTasks []models.PingTask) map[string]pi
 	recs, err := metricstore.GetPingRecords(context.Background(), uuid, -1, start, end)
 	if err != nil || len(recs) == 0 {
 		empty := map[string]pingStat{}
-		pingStatsCache.Set(key, empty, cache.DefaultExpiration)
+		pingStatsCache.Set(key, empty, ttlcache.DefaultExpiration)
 		return empty
 	}
 	grouped := make(map[uint][]models.PingRecord)
@@ -160,7 +158,7 @@ func getPingStatsForNode(uuid string, pingTasks []models.PingTask) map[string]pi
 			Max:    maxLat,
 		}
 	}
-	pingStatsCache.Set(key, result, cache.DefaultExpiration)
+	pingStatsCache.Set(key, result, ttlcache.DefaultExpiration)
 	return result
 }
 
@@ -207,12 +205,30 @@ func init() {
 			Returns: "Record | { [uuid]: Record }",
 		},
 	)
-	Register("getMe", func(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.JsonRpcError) {
-		return getMe(ctx, req)
+	RegisterWithGroupAndMeta("getMe", "common",
+		func(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.JsonRpcError) {
+			return getMe(ctx, req)
+		},
+		&rpc.MethodMeta{
+			Summary: "Get current authenticated principal or user profile",
+			Returns: "{ logged_in, username, uuid, sso_id, sso_type, 2fa_enabled }",
+		},
+	)
+	RegisterWithGroupAndMeta("getPublicInfo", "common", getPublicInfo, &rpc.MethodMeta{
+		Summary: "Get public site info and theme metadata",
+		Returns: "object",
 	})
-	Register("getPublicInfo", getPublicInfo)
-	Register("getVersion", getVersion)
-	Register("getNodeRecentStatus", getNodeRecentStatus)
+	RegisterWithGroupAndMeta("getVersion", "common", getVersion, &rpc.MethodMeta{
+		Summary: "Get server version and commit hash",
+		Returns: "{ version, hash }",
+	})
+	RegisterWithGroupAndMeta("getNodeRecentStatus", "common", getNodeRecentStatus, &rpc.MethodMeta{
+		Summary: "Get recent status buffer records for a node",
+		Params: []rpc.ParamMeta{
+			{Name: "uuid", Type: "string", Required: true, Description: "Client UUID"},
+		},
+		Returns: "{ count, records: Record[] }",
+	})
 }
 
 func getNodes(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.JsonRpcError) {
@@ -327,33 +343,37 @@ func getNodesLatestStatus(ctx context.Context, req *rpc.JsonRpcRequest) (any, *r
 	}
 
 	type recordLike struct {
-		Client          string              `json:"client"`
-		Time            time.Time           `json:"time"`
-		Cpu             float32             `json:"cpu"`
-		Gpu             float32             `json:"gpu"`
-		GpuCount        int                 `json:"gpu_count,omitempty"`
-		GpuAverageUsage float64             `json:"gpu_average_usage,omitempty"`
-		GpuDetailedInfo []v2.GPUDeviceInfo  `json:"gpu_detailed_info,omitempty"`
-		Ram             int64               `json:"ram"`
-		RamTotal        int64               `json:"ram_total"`
-		Swap            int64               `json:"swap"`
-		SwapTotal       int64               `json:"swap_total"`
-		Load            float32             `json:"load"`
-		Load5           float32             `json:"load5"`
-		Load15          float32             `json:"load15"`
-		Temp            float32             `json:"temp"`
-		Disk            int64               `json:"disk"`
-		DiskTotal       int64               `json:"disk_total"`
-		NetIn           int64               `json:"net_in"`
-		NetOut          int64               `json:"net_out"`
-		NetTotalUp      int64               `json:"net_total_up"`
-		NetTotalDown    int64               `json:"net_total_down"`
-		Process         int                 `json:"process"`
-		Connections     int                 `json:"connections"`
-		ConnectionsUdp  int                 `json:"connections_udp"`
-		Online          bool                `json:"online"`
-		Uptime          int64               `json:"uptime"`
-		Ping            map[string]pingStat `json:"ping"`
+		Client            string              `json:"client"`
+		Time              time.Time           `json:"time"`
+		Cpu               float32             `json:"cpu"`
+		Gpu               float32             `json:"gpu"`
+		GpuCount          int                 `json:"gpu_count,omitempty"`
+		GpuAverageUsage   float64             `json:"gpu_average_usage,omitempty"`
+		GpuDetailedInfo   []v2.GPUDeviceInfo  `json:"gpu_detailed_info,omitempty"`
+		Ram               int64               `json:"ram"`
+		RamTotal          int64               `json:"ram_total"`
+		Swap              int64               `json:"swap"`
+		SwapTotal         int64               `json:"swap_total"`
+		Load              float32             `json:"load"`
+		Load5             float32             `json:"load5"`
+		Load15            float32             `json:"load15"`
+		Temp              float32             `json:"temp"`
+		Disk              int64               `json:"disk"`
+		DiskTotal         int64               `json:"disk_total"`
+		NetIn             int64               `json:"net_in"`
+		NetOut            int64               `json:"net_out"`
+		NetTotalUp        int64               `json:"net_total_up"`
+		NetTotalDown      int64               `json:"net_total_down"`
+		TrafficCycleMode  string              `json:"traffic_cycle_mode,omitempty"`
+		TrafficCycleStart *time.Time          `json:"traffic_cycle_start,omitempty"`
+		TrafficCycleEnd   *time.Time          `json:"traffic_cycle_end,omitempty"`
+		TrafficCalibrated bool                `json:"traffic_calibrated,omitempty"`
+		Process           int                 `json:"process"`
+		Connections       int                 `json:"connections"`
+		ConnectionsUdp    int                 `json:"connections_udp"`
+		Online            bool                `json:"online"`
+		Uptime            int64               `json:"uptime"`
+		Ping              map[string]pingStat `json:"ping"`
 	}
 
 	respMap := make(map[string]recordLike, len(latest))
@@ -366,31 +386,36 @@ func getNodesLatestStatus(ctx context.Context, req *rpc.JsonRpcRequest) (any, *r
 			return
 		}
 		stats := getPingStatsForNode(uuid, pingTasks)
+		traffic := trafficledger.ResolveDisplay(uuid, rep.Network.TotalUp, rep.Network.TotalDown)
 		rl := recordLike{
-			Client:         uuid,
-			Time:           rep.UpdatedAt,
-			Cpu:            float32(rep.CPU.Usage),
-			Gpu:            gpuUsageFromReport(rep),
-			Ram:            rep.Ram.Used,
-			RamTotal:       rep.Ram.Total,
-			Swap:           rep.Swap.Used,
-			SwapTotal:      rep.Swap.Total,
-			Load:           float32(rep.Load.Load1),
-			Load5:          float32(rep.Load.Load5),
-			Load15:         float32(rep.Load.Load15),
-			Temp:           0,
-			Disk:           rep.Disk.Used,
-			DiskTotal:      rep.Disk.Total,
-			NetIn:          rep.Network.Down,
-			NetOut:         rep.Network.Up,
-			NetTotalUp:     rep.Network.TotalUp,
-			NetTotalDown:   rep.Network.TotalDown,
-			Process:        rep.Process,
-			Connections:    rep.Connections.TCP + rep.Connections.UDP,
-			ConnectionsUdp: rep.Connections.UDP,
-			Online:         onlineSet[uuid],
-			Uptime:         rep.Uptime,
-			Ping:           stats,
+			Client:            uuid,
+			Time:              rep.UpdatedAt,
+			Cpu:               float32(rep.CPU.Usage),
+			Gpu:               gpuUsageFromReport(rep),
+			Ram:               rep.Ram.Used,
+			RamTotal:          rep.Ram.Total,
+			Swap:              rep.Swap.Used,
+			SwapTotal:         rep.Swap.Total,
+			Load:              float32(rep.Load.Load1),
+			Load5:             float32(rep.Load.Load5),
+			Load15:            float32(rep.Load.Load15),
+			Temp:              0,
+			Disk:              rep.Disk.Used,
+			DiskTotal:         rep.Disk.Total,
+			NetIn:             rep.Network.Down,
+			NetOut:            rep.Network.Up,
+			NetTotalUp:        traffic.Up,
+			NetTotalDown:      traffic.Down,
+			TrafficCycleMode:  traffic.Mode,
+			TrafficCycleStart: traffic.CycleStartAt,
+			TrafficCycleEnd:   traffic.CycleEndAt,
+			TrafficCalibrated: traffic.Calibrated,
+			Process:           rep.Process,
+			Connections:       rep.Connections.TCP + rep.Connections.UDP,
+			ConnectionsUdp:    rep.Connections.UDP,
+			Online:            onlineSet[uuid],
+			Uptime:            rep.Uptime,
+			Ping:              stats,
 		}
 		if rep.GPU != nil {
 			rl.GpuCount = rep.GPU.Count
@@ -440,6 +465,10 @@ func getMe(ctx context.Context, _ *rpc.JsonRpcRequest) (any, *rpc.JsonRpcError) 
 		if meta.User == nil {
 			resp.LoggedIn = true
 			resp.Username = "api_key"
+			if meta.Principal.APIKeyName != "" {
+				resp.Username = meta.Principal.APIKeyName
+			}
+			resp.UUID = meta.Principal.APIKeyID
 			return resp, nil
 		}
 		resp.TwoFAEnabled = meta.User.TwoFactor != ""
